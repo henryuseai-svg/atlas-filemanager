@@ -157,6 +157,14 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
                     std::thread::sleep(delay);
                     delay *= 2;
                 }
+                // MSIX-packaged builds: AppData virtualization refuses the plain rename.
+                Err(error) if error.error.raw_os_error() == Some(17) => {
+                    atlas_win_space::persistence::replace_file_copy_allowed(
+                        error.file.path(),
+                        path,
+                    )?;
+                    break;
+                }
                 Err(error) => return Err(error.error),
             }
         }
