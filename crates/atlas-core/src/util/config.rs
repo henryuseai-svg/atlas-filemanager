@@ -102,9 +102,24 @@ fn read_or_default<T: DeserializeOwned + Default>(file: &str) -> T {
 }
 
 /// Read an optional JSON blob — `None` if the file is missing or unparseable.
+/// Falls back to the `.bak` copy that `write_atomic` keeps where a plain rename
+/// is impossible (MSIX), so an interrupted copy never costs the user their data.
 fn read_opt<T: DeserializeOwned>(file: &str) -> Option<T> {
-    let path = config_dir().join(file);
-    let bytes = std::fs::read(&path).ok()?;
+    read_with_backup(&config_dir().join(file))
+}
+
+fn read_with_backup<T: DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    parse_json(path).or_else(|| parse_json(&backup_path(path)))
+}
+
+fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    name.into()
+}
+
+fn parse_json<T: DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(e) => {
@@ -158,7 +173,10 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
                     delay *= 2;
                 }
                 // MSIX-packaged builds: AppData virtualization refuses the plain rename.
+                // That replace is a copy and can be cut short, so keep the old
+                // complete file as `.bak` for `read_opt` to fall back on.
                 Err(error) if error.error.raw_os_error() == Some(17) => {
+                    let _ = std::fs::copy(path, backup_path(path));
                     atlas_win_space::persistence::replace_file_copy_allowed(
                         error.file.path(),
                         path,
@@ -355,6 +373,15 @@ pub fn save_network_shares(shares: &[atlas_model::network_share::NetworkShare]) 
 #[cfg(test)]
 mod tests {
     use super::write_atomic;
+
+    #[test]
+    fn corrupt_file_falls_back_to_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("profiles.json");
+        std::fs::write(&file, b"{\"half").unwrap();
+        std::fs::write(super::backup_path(&file), b"[1,2]").unwrap();
+        assert_eq!(super::read_with_backup::<Vec<u8>>(&file), Some(vec![1, 2]));
+    }
 
     #[test]
     fn custom_theme_save_roundtrips_and_preserves_bundled_presets() {
